@@ -2,7 +2,9 @@
 
 A self-contained peer-to-peer file transfer script using [prime-iroh](https://github.com/n0-computer/iroh-ffi). Transfer files and directories directly between machines without intermediary servers.
 
-This script was developed with assistance from [aider.chat](https://github.com/Aider-AI/aider/), more specifically using [aider_builder](https://github.com/thiswillbeyourgithub/AiderBuilder).
+This script was developed with assistance from [aider.chat](https://github.com/Aider-AI/aider/), more specifically using [aider_builder](https://github.com/thiswillbeyourgithub/AiderBuilder). The encryption layer of version 3.0.0 was added with Claude Code.
+
+> **Disclaimer (December 2026, added with Claude Code):** I no longer use this tool myself. iroh's own transport relies on elliptic curves (X25519, Ed25519), which late-2026 cryptography results suggest are weaker than assumed. Version 3.0.0 adds an encryption layer keyed by the shared token to limit the damage, but it has not been reviewed by anyone else. Please check the latest cryptography news before relying on it for anything sensitive.
 
 ## Features
 
@@ -12,6 +14,7 @@ This script was developed with assistance from [aider.chat](https://github.com/A
 - **Deterministic connections**: Uses shared token to derive connection parameters
 - **Zero configuration**: Self-contained script runs via `uv run` with automatic dependency management
 - **Integrity verification**: SHA256 hash verification ensures file integrity after transfer
+- **Token-keyed encryption**: All messages are encrypted and authenticated with AES-256-GCM, using a key derived from the token, on top of iroh's own encryption
 - **Configurable parameters**: Adjust latency, chunk size, and logging verbosity
 - **Verbose logging**: Optional debug mode for troubleshooting
 
@@ -128,19 +131,22 @@ uv run iroh_send.py --verbose large_project/
 
 ## How It Works
 
-1. **Token Derivation**: Both sender and receiver derive deterministic seeds from the shared `IROH_SEND_TOKEN` using SHA256 hashing
+1. **Token Derivation**: Both sender and receiver stretch the shared `IROH_SEND_TOKEN` with scrypt (64 MiB, about 0.2 s) into a master key, then derive from it the two node seeds and a separate 256 bit encryption key with HMAC-SHA256
 2. **Node Creation**: Each peer creates an iroh node with their derived seed, resulting in predictable peer IDs
 3. **Connection**: Peers connect to each other using the derived peer IDs
-4. **Version Check**: Protocol version is verified to ensure compatibility between sender and receiver
-5. **Metadata Transfer**: Sender transmits JSON metadata describing files, sizes, SHA256 hashes, and chunk counts
-6. **File Transfer**: Files are compressed individually using gzip and transferred sequentially in chunks with progress tracking
-7. **Integrity Verification**: Each file's SHA256 hash is verified after transfer to ensure data integrity
-8. **Directory Handling**: Directories are walked recursively and each file is compressed and transferred individually, preserving the directory structure
-9. **Memory Efficiency**: Files are processed in configurable chunks - data is read, compressed, and sent chunk by chunk without storing entire files in memory. This allows efficient transfer of arbitrarily large files and directories
+4. **Secure Channel**: Each side sends 32 random bytes, and the session key is HMAC-SHA256(encryption key, both random values). Every following message is encrypted with AES-256-GCM under that key, with a per-direction counter as nonce, so a wrong token, a modified message, a replayed message or a dropped message stops the transfer
+5. **Version Check**: Protocol version is verified to ensure compatibility between sender and receiver
+6. **Metadata Transfer**: Sender transmits JSON metadata describing files, sizes, SHA256 hashes, and chunk counts
+7. **File Transfer**: Files are compressed individually using gzip and transferred sequentially in chunks with progress tracking
+8. **Integrity Verification**: Each file's SHA256 hash is verified after transfer to ensure data integrity
+9. **Directory Handling**: Directories are walked recursively and each file is compressed and transferred individually, preserving the directory structure
+10. **Memory Efficiency**: Files are processed in configurable chunks - data is read, compressed, and sent chunk by chunk without storing entire files in memory. This allows efficient transfer of arbitrarily large files and directories
 
 ## Security Considerations
 
 - The `IROH_SEND_TOKEN` should be kept secret and shared only between sender and receiver
+- The token is the only real secret: use a long random one (for example `python -c "import secrets; print(secrets.token_urlsafe(32))"`). prime-iroh only accepts a 64 bit seed for the node key pair, and node IDs are visible to iroh's discovery and relay servers, so the node identity alone is not a strong secret. This is why the files are protected by the separate token-derived key, which never leaves the machine
+- Anyone who knows the token can derive the node keys and the encryption key. Use a fresh token for each transfer if possible
 - Transfers are peer-to-peer; ensure you trust the peer you're connecting with
 - The script will refuse to overwrite existing files/directories on the receiver side
 
