@@ -4,7 +4,7 @@ Self-contained file transfer script using prime-iroh.
 
 Requirements for uv run:
 # /// script
-# requires-python = ">=3.8"
+# requires-python = ">=3.9"
 # dependencies = [
 #     "prime-iroh>=0.3.1",
 #     "fire",
@@ -205,6 +205,21 @@ class SecureChannel:
         return data
 
 
+def is_safe_relative_path(path) -> bool:
+    """Return True if a path sent by the peer stays inside the current directory.
+
+    Refuses absolute paths, '..' components, and anything that resolves outside
+    the current directory (for example through an existing symlink).
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    candidate = Path(path)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return False
+    cwd = Path.cwd().resolve()
+    return (cwd / candidate).resolve().is_relative_to(cwd)
+
+
 def get_node_id_from_seed(seed: int) -> str:
     """Get the peer ID that would be generated from a given seed."""
     # Create temporary node to get its peer ID
@@ -381,6 +396,10 @@ def receiver_mode(token: str, verbose: bool = False):
         if not isinstance(item, dict):
             print(f"ERROR: Expected metadata item {i} to be dict, got {type(item)}")
             print(f"Item content: {item}")
+            node.close()
+            sys.exit(1)
+        if not is_safe_relative_path(item.get("path")):
+            print(f"ERROR: Refusing unsafe path from sender: {item.get('path')!r}")
             node.close()
             sys.exit(1)
 

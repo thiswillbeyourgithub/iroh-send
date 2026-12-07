@@ -20,7 +20,7 @@ This script was developed with assistance from [aider.chat](https://github.com/A
 
 ## Requirements
 
-- Python 3.8 or higher
+- Python 3.9 or higher
 - `uv run` (part of the `uv` package manager)
 
 ## Usage
