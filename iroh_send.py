@@ -9,6 +9,7 @@ Requirements for uv run:
 #     "prime-iroh>=0.3.1",
 #     "fire",
 #     "tqdm",
+#     "cryptography",
 # ]
 # ///
 
@@ -25,6 +26,7 @@ import sys
 import json
 import time
 import hashlib
+import hmac
 import gzip
 import tempfile
 import shutil
@@ -35,9 +37,21 @@ from typing import List, Dict, Any, Tuple
 import fire
 from tqdm import tqdm
 from prime_iroh import Node
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # Version of the protocol - sender and receiver must match
-VERSION = "2.2.0"
+VERSION = "3.0.0"
+
+# scrypt parameters for stretching the token: 64 MiB and about 0.2 s per derivation,
+# so that guessing a weak token from an observed node ID or recorded traffic is slow
+KDF_SALT = b"iroh_send-v3"
+KDF_N = 2**16
+KDF_R = 8
+KDF_MAXMEM = 2**27
+
+# Length of the random value each side contributes to the session key
+SESSION_NONCE_LEN = 32
 
 # Chunk size for file transfers (5 MB) - files are sent/received in chunks to allow streaming
 CHUNK_SIZE = 1024 * 1024 * 5
@@ -93,19 +107,102 @@ def parse_size(size_str: str) -> int:
     return int(number * multipliers[suffix])
 
 
-def derive_seeds(token: str) -> Tuple[int, int]:
-    """Derive sender and receiver seeds from token using SHA256."""
-    sender_token = token + "sender"
-    receiver_token = token + "receiver"
+def derive_secrets(token: str) -> Tuple[int, int, bytes]:
+    """Derive the node seeds and the encryption key from the token.
 
-    sender_hash = hashlib.sha256(sender_token.encode()).digest()
-    receiver_hash = hashlib.sha256(receiver_token.encode()).digest()
+    prime-iroh only accepts a 64 bit seed for the node key pair, and node IDs are
+    published through discovery, so the node identity alone is not a strong secret.
+    Confidentiality and authenticity therefore rest on a separate 256 bit key that
+    never leaves the machine. Everything comes from one scrypt master key, so a node
+    ID gives no shortcut for guessing the token.
 
-    # Convert first 8 bytes to int for seed
-    sender_seed = int.from_bytes(sender_hash[:8], byteorder="big")
-    receiver_seed = int.from_bytes(receiver_hash[:8], byteorder="big")
+    Returns
+    -------
+    Tuple[int, int, bytes]
+        (sender_seed, receiver_seed, token_key)
+    """
+    master = hashlib.scrypt(
+        token.encode(),
+        salt=KDF_SALT,
+        n=KDF_N,
+        r=KDF_R,
+        p=1,
+        maxmem=KDF_MAXMEM,
+        dklen=32,
+    )
 
-    return sender_seed, receiver_seed
+    def subkey(label: bytes) -> bytes:
+        return hmac.new(master, label, hashlib.sha256).digest()
+
+    sender_seed = int.from_bytes(subkey(b"sender seed")[:8], byteorder="big")
+    receiver_seed = int.from_bytes(subkey(b"receiver seed")[:8], byteorder="big")
+    return sender_seed, receiver_seed, subkey(b"token key")
+
+
+class SecureChannel:
+    """AES-256-GCM layer keyed by the token, on top of iroh's own transport.
+
+    iroh's transport relies on elliptic curves (X25519, Ed25519) only, so this layer
+    keeps the transfer confidential and authenticated as long as the token is secret,
+    even if those curves fall. Each run mixes fresh random values from both sides into
+    the key, so reusing a token never reuses a nonce, and a recorded run cannot be
+    replayed into a new one. Each direction has its own message counter, so a dropped,
+    reordered or replayed message fails decryption.
+    """
+
+    def __init__(self, node: Node, token_key: bytes, is_sender: bool, latency: int):
+        self.node = node
+        self.latency = latency
+        self.send_dir = b"\x00" if is_sender else b"\x01"
+        self.recv_dir = b"\x01" if is_sender else b"\x00"
+        self.send_counter = 0
+        self.recv_counter = 0
+
+        # Exchange random session nonces (they need not be secret)
+        own_nonce = os.urandom(SESSION_NONCE_LEN)
+        send_work = node.isend(msg=own_nonce, tag=0, latency=latency)
+        peer_nonce = node.irecv(tag=0).wait()
+        send_work.wait()
+        if len(peer_nonce) != SESSION_NONCE_LEN:
+            self._fail("unexpected handshake message")
+
+        sender_nonce, receiver_nonce = (
+            (own_nonce, peer_nonce) if is_sender else (peer_nonce, own_nonce)
+        )
+        session_key = hmac.new(
+            token_key, b"session" + sender_nonce + receiver_nonce, hashlib.sha256
+        ).digest()
+        self.aead = AESGCM(session_key)
+
+    def _fail(self, reason: str):
+        print(
+            f"ERROR: secure channel failed ({reason}). Either the tokens differ, the "
+            f"data was tampered with, or the other side does not run version {VERSION}."
+        )
+        self.node.close()
+        sys.exit(1)
+
+    @staticmethod
+    def _nonce(direction: bytes, counter: int) -> bytes:
+        return direction + b"\x00" * 3 + counter.to_bytes(8, byteorder="big")
+
+    def send(self, data: bytes):
+        ciphertext = self.aead.encrypt(
+            self._nonce(self.send_dir, self.send_counter), data, None
+        )
+        self.send_counter += 1
+        self.node.isend(msg=ciphertext, tag=0, latency=self.latency).wait()
+
+    def recv(self) -> bytes:
+        ciphertext = self.node.irecv(tag=0).wait()
+        try:
+            data = self.aead.decrypt(
+                self._nonce(self.recv_dir, self.recv_counter), ciphertext, None
+            )
+        except InvalidTag:
+            self._fail("authentication failed")
+        self.recv_counter += 1
+        return data
 
 
 def get_node_id_from_seed(seed: int) -> str:
@@ -214,10 +311,7 @@ def receiver_mode(token: str, verbose: bool = False):
     """
     logger = logging.getLogger(__name__)
 
-    logger.debug(f"Token: {token[:8]}...{token[-8:]}")
-    sender_seed, receiver_seed = derive_seeds(token)
-    logger.debug(f"Sender seed: {sender_seed}")
-    logger.debug(f"Receiver seed: {receiver_seed}")
+    sender_seed, receiver_seed, token_key = derive_secrets(token)
 
     sender_node_id = get_node_id_from_seed(sender_seed)
     logger.debug(f"Sender node ID: {sender_node_id}")
@@ -236,12 +330,12 @@ def receiver_mode(token: str, verbose: bool = False):
         node.close()
         sys.exit(1)
 
+    channel = SecureChannel(node, token_key, is_sender=False, latency=100)
     print("Receiver ready - waiting for metadata...")
 
     # Receive metadata
     logger.debug("Starting metadata receive...")
-    recv_work = node.irecv(tag=0)
-    metadata_bytes = recv_work.wait()
+    metadata_bytes = channel.recv()
     logger.debug(f"Received {len(metadata_bytes)} bytes of metadata")
 
     metadata_wrapper = json.loads(metadata_bytes.decode("utf-8"))
@@ -339,8 +433,7 @@ def receiver_mode(token: str, verbose: bool = False):
                         logger.debug(
                             f"Receiving chunk {chunk_idx + 1}/{item['num_chunks']}"
                         )
-                        recv_work = node.irecv(tag=0)
-                        compressed_chunk = recv_work.wait()
+                        compressed_chunk = channel.recv()
                         logger.debug(
                             f"Received {len(compressed_chunk)} compressed bytes"
                         )
@@ -396,8 +489,7 @@ def receiver_mode(token: str, verbose: bool = False):
 
     # Send acknowledgment to sender so it knows we received everything
     logger.debug("Sending ACK to sender...")
-    ack_work = node.isend(msg=b"ACK", tag=0, latency=100)
-    ack_work.wait()
+    channel.send(b"ACK")
     logger.debug("ACK sent")
 
     print("All files received successfully!")
@@ -428,10 +520,7 @@ def sender_mode(
     """
     logger = logging.getLogger(__name__)
 
-    logger.debug(f"Token: {token[:8]}...{token[-8:]}")
-    sender_seed, receiver_seed = derive_seeds(token)
-    logger.debug(f"Sender seed: {sender_seed}")
-    logger.debug(f"Receiver seed: {receiver_seed}")
+    sender_seed, receiver_seed, token_key = derive_secrets(token)
 
     receiver_node_id = get_node_id_from_seed(receiver_seed)
     logger.debug(f"Receiver node ID: {receiver_node_id}")
@@ -450,6 +539,7 @@ def sender_mode(
         node.close()
         sys.exit(1)
 
+    channel = SecureChannel(node, token_key, is_sender=True, latency=latency)
     print(f"Sender ready - preparing metadata for {len(files)} items...")
 
     # Prepare metadata and calculate sizes
@@ -543,8 +633,7 @@ def sender_mode(
     print(f"Metadata JSON ({len(metadata_bytes)} bytes): {metadata_json}")
 
     logger.debug("Sending metadata...")
-    send_work = node.isend(msg=metadata_bytes, tag=0, latency=latency)
-    send_work.wait()
+    channel.send(metadata_bytes)
     logger.debug("Metadata sent successfully")
 
     print(f"Metadata sent - ready to send files")
@@ -572,8 +661,7 @@ def sender_mode(
                     logger.debug(f"Compressed chunk to {len(compressed_chunk)} bytes")
 
                     # Send compressed chunk
-                    send_work = node.isend(msg=compressed_chunk, tag=0, latency=latency)
-                    send_work.wait()
+                    channel.send(compressed_chunk)
                     logger.debug(f"Sent chunk {chunk_idx + 1}/{meta['num_chunks']}")
 
                     # Update progress bar with uncompressed chunk size
@@ -585,8 +673,7 @@ def sender_mode(
     # Wait for receiver acknowledgment before closing
     print("Waiting for receiver acknowledgment...")
     logger.debug("Waiting for ACK from receiver...")
-    ack_work = node.irecv(tag=0)
-    ack_bytes = ack_work.wait()
+    ack_bytes = channel.recv()
     logger.debug(f"Received ACK: {ack_bytes}")
 
     print("All files sent successfully!")
